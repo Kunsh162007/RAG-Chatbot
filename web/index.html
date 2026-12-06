@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Multimodal Technical RAG Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <style>
+    body { background-color: #0b0f19; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
+    .glass { background: rgba(17, 24, 39, 0.7); backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.08); }
+    .badge-route { padding: 3px 8px; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col p-4 md:p-8">
+
+  <!-- Header -->
+  <header class="max-w-6xl w-full mx-auto flex flex-col md:flex-row justify-between items-center mb-6 pb-4 border-b border-gray-800 gap-4">
+    <div>
+      <h1 class="text-2xl font-bold bg-gradient-to-r from-blue-400 via-indigo-400 to-purple-400 bg-clip-text text-transparent">
+        Enterprise Multimodal Technical RAG
+      </h1>
+      <p class="text-xs text-gray-400 mt-1">
+        vLLM Speculative Decoding (Qwen 7B+0.5B) • Prefix Caching • 60s Inactivity Eviction • RTX 4060 (8GB VRAM)
+      </p>
+    </div>
+    <div class="flex items-center gap-3">
+      <div class="flex items-center gap-2 text-xs bg-gray-800/80 px-3 py-1.5 rounded-lg border border-gray-700">
+        <i class="fa-solid fa-key text-yellow-400"></i>
+        <input id="apiKeyInput" type="text" value="dev-admin-key" class="bg-transparent border-none outline-none text-gray-300 w-32 font-mono" placeholder="API Key" />
+      </div>
+      <div id="healthBadge" class="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-500/30 text-emerald-400">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Engine Online
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Grid -->
+  <main class="max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6 flex-1">
+    
+    <!-- Left Column: Controls & Ingestion -->
+    <div class="space-y-6">
+      
+      <!-- Ingestion Card -->
+      <div class="glass p-5 rounded-xl space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold flex items-center gap-2 text-gray-200">
+            <i class="fa-solid fa-file-pdf text-red-400"></i> Ingest Technical PDF
+          </h2>
+          <span class="text-[10px] bg-indigo-900/40 text-indigo-300 px-2 py-0.5 rounded border border-indigo-700/50">Option A: Vision-LLM</span>
+        </div>
+        <p class="text-xs text-gray-400">Upload technical PDFs containing architecture diagrams, ablation graphs, or benchmark plots.</p>
+        
+        <input type="file" id="pdfFileInput" accept=".pdf" class="hidden" onchange="handleFileSelect(event)" />
+        <label for="pdfFileInput" class="flex flex-col items-center justify-center p-4 border-2 border-dashed border-gray-700 hover:border-indigo-500 rounded-lg cursor-pointer transition bg-gray-900/30 group">
+          <i class="fa-solid fa-cloud-arrow-up text-2xl text-gray-500 group-hover:text-indigo-400 mb-2 transition"></i>
+          <span id="uploadLabel" class="text-xs text-gray-400 text-center">Click to select PDF</span>
+        </label>
+        
+        <button id="uploadBtn" onclick="uploadPdf()" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold py-2 rounded-lg transition disabled:opacity-50">
+          Upload & Index Multimodal Context
+        </button>
+        <div id="uploadStatus" class="text-[11px] text-gray-400 hidden"></div>
+      </div>
+
+      <!-- System Architecture & Constraints Card -->
+      <div class="glass p-5 rounded-xl space-y-3">
+        <h2 class="text-sm font-semibold flex items-center gap-2 text-gray-200">
+          <i class="fa-solid fa-microchip text-blue-400"></i> Memory & Engine Metrics
+        </h2>
+        <div class="space-y-2 text-xs">
+          <div class="flex justify-between pb-1 border-b border-gray-800">
+            <span class="text-gray-400">Hardware Ceiling:</span>
+            <span class="font-mono text-gray-300">8.0 GB VRAM (RTX 4060)</span>
+          </div>
+          <div class="flex justify-between pb-1 border-b border-gray-800">
+            <span class="text-gray-400">Target Model:</span>
+            <span class="font-mono text-gray-300">Qwen2.5-7B (4-bit AWQ)</span>
+          </div>
+          <div class="flex justify-between pb-1 border-b border-gray-800">
+            <span class="text-gray-400">Draft Model:</span>
+            <span class="font-mono text-gray-300">Qwen2.5-0.5B</span>
+          </div>
+          <div class="flex justify-between pb-1 border-b border-gray-800">
+            <span class="text-gray-400">KV Memory Architecture:</span>
+            <span class="font-mono text-blue-400">PagedAttention + Prefix Cache</span>
+          </div>
+          <div class="flex justify-between pb-1 border-b border-gray-800">
+            <span class="text-gray-400">Inactivity Eviction:</span>
+            <span class="font-mono text-amber-400">60s Auto-Sweep</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-gray-400">Reranker & Embedder:</span>
+            <span class="font-mono text-emerald-400">CPU-Offloaded</span>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Right Column: Query & Response Interactive Terminal -->
+    <div class="lg:col-span-2 flex flex-col space-y-4">
+      
+      <!-- Query Box -->
+      <div class="glass p-5 rounded-xl space-y-3">
+        <label class="text-xs font-semibold text-gray-300 flex items-center justify-between">
+          <span>Ask Technical Question</span>
+          <span class="text-gray-500 font-normal text-[11px]">Session ID: <code id="sessionIdDisplay" class="text-indigo-400">demo-session-1</code></span>
+        </label>
+        <div class="relative">
+          <textarea id="queryInput" rows="3" class="w-full bg-gray-900/80 border border-gray-700 focus:border-indigo-500 rounded-lg p-3 text-sm text-gray-200 outline-none resize-none transition" placeholder="e.g. In Figure 2, what is the throughput of speculative decoding at batch size 1?"></textarea>
+          <div class="absolute bottom-2.5 right-2.5 flex gap-2">
+            <button onclick="runSample('chart')" class="text-[10px] bg-gray-800 hover:bg-gray-700 px-2 py-1 rounded text-gray-400 transition">Sample Chart Query</button>
+            <button onclick="runSample('direct')" class="text-[10px] bg-gray-800 hover:bg-gray-700 px-2 py-1 rounded text-gray-400 transition">Sample Routing Query</button>
+          </div>
+        </div>
+        <div class="flex justify-between items-center gap-3 flex-wrap">
+          <div class="text-[11px] text-gray-500 flex items-center gap-1">
+            <i class="fa-solid fa-bolt text-yellow-400"></i> Fast Two-Tier Embedding + Fallback Router
+          </div>
+          <div class="flex items-center gap-3">
+            <label class="flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer select-none">
+              <input id="compareToggle" type="checkbox" checked class="accent-indigo-500 rounded" />
+              <span>Compare vs. Naive RAG</span>
+            </label>
+            <button id="sendBtn" onclick="submitQuery()" class="bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold px-5 py-2 rounded-lg transition flex items-center gap-2">
+              <span>Analyze & Search</span>
+              <i class="fa-solid fa-arrow-right"></i>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Response Card -->
+      <div id="responseContainer" class="glass p-5 rounded-xl flex-1 space-y-4 hidden">
+        
+        <!-- Metrics Header -->
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-gray-800">
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-gray-400">Route:</span>
+            <span id="routeBadge" class="badge-route bg-blue-900/60 text-blue-300 border border-blue-600/50"></span>
+            <span id="confidenceBadge" class="text-xs text-gray-400 font-mono"></span>
+          </div>
+          <div class="flex items-center gap-3 text-xs font-mono text-gray-300">
+            <span title="Total Latency"><i class="fa-regular fa-clock text-indigo-400 mr-1"></i><span id="totalLatency"></span>ms</span>
+            <span title="VRAM Allocation" class="text-emerald-400 font-semibold"><i class="fa-solid fa-memory mr-1"></i>6.8 / 8.0 GB</span>
+          </div>
+        </div>
+
+        <!-- Latency Breakdown Bar -->
+        <div class="space-y-1">
+          <div class="text-[10px] text-gray-400 flex justify-between font-mono">
+            <span>Routing: <b id="routingMs">0</b>ms</span>
+            <span>Retrieval: <b id="retrievalMs">0</b>ms</span>
+            <span>Reranking: <b id="rerankMs">0</b>ms</span>
+            <span>vLLM Gen: <b id="llmMs">0</b>ms</span>
+          </div>
+          <div class="h-1.5 w-full bg-gray-800 rounded-full overflow-hidden flex">
+            <div id="barRouting" class="bg-purple-500 h-full" style="width: 5%"></div>
+            <div id="barRetrieval" class="bg-blue-500 h-full" style="width: 15%"></div>
+            <div id="barRerank" class="bg-amber-500 h-full" style="width: 10%"></div>
+            <div id="barLlm" class="bg-emerald-500 h-full" style="width: 70%"></div>
+          </div>
+        </div>
+
+        <!-- Answer Text -->
+        <div class="space-y-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-emerald-400">Proposed Multimodal RAG Response</h3>
+          <div id="answerContent" class="text-sm leading-relaxed text-gray-200 bg-gray-900/50 p-4 rounded-lg border border-emerald-800/50 whitespace-pre-wrap font-sans"></div>
+        </div>
+
+        <!-- Naive RAG Comparison Panel -->
+        <div id="naiveCompareContainer" class="space-y-2 hidden">
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-rose-400">Naive RAG Baseline (Vector-Only, Text-Only, No Charts/Reranker)</h3>
+            <span id="naiveLatency" class="text-[11px] font-mono text-gray-400"></span>
+          </div>
+          <div id="naiveAnswerContent" class="text-sm leading-relaxed text-gray-300 bg-gray-900/50 p-4 rounded-lg border border-rose-900/50 whitespace-pre-wrap font-sans"></div>
+        </div>
+
+        <!-- Citations / Context Retained -->
+        <div id="citationsContainer" class="space-y-2 hidden">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-gray-400 flex items-center justify-between">
+            <span>Ground Truth Citations & Figures</span>
+            <span id="citationsCount" class="text-[10px] text-indigo-400 font-mono"></span>
+          </h3>
+          <div id="citationsList" class="space-y-2"></div>
+        </div>
+
+      </div>
+
+    </div>
+
+  </main>
+
+  <script>
+    const API_BASE = "/api/v1";
+    let selectedFile = null;
+
+    function handleFileSelect(e) {
+      if (e.target.files.length > 0) {
+        selectedFile = e.target.files[0];
+        document.getElementById('uploadLabel').innerText = selectedFile.name + " (" + (selectedFile.size / 1024).toFixed(1) + " KB)";
+      }
+    }
+
+    async function uploadPdf() {
+      if (!selectedFile) {
+        alert("Please select a PDF file first.");
+        return;
+      }
+      const apiKey = document.getElementById('apiKeyInput').value;
+      const statusDiv = document.getElementById('uploadStatus');
+      const uploadBtn = document.getElementById('uploadBtn');
+      
+      statusDiv.classList.remove('hidden');
+      statusDiv.innerText = "Extracting layout and analyzing charts with Vision-LLM...";
+      uploadBtn.disabled = true;
+
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+
+      try {
+        const resp = await fetch(`${API_BASE}/ingest`, {
+          method: 'POST',
+          headers: { 'X-API-Key': apiKey },
+          body: formData
+        });
+        const data = await resp.json();
+        if (resp.ok) {
+          statusDiv.innerHTML = `<span class="text-emerald-400 font-semibold">✓ ${data.message}</span>`;
+        } else {
+          statusDiv.innerHTML = `<span class="text-red-400 font-semibold">Error: ${data.detail || 'Upload failed'}</span>`;
+        }
+      } catch (err) {
+        statusDiv.innerHTML = `<span class="text-red-400">Connection error: ${err.message}</span>`;
+      } finally {
+        uploadBtn.disabled = false;
+      }
+    }
+
+    function runSample(type) {
+      if (type === 'chart') {
+        document.getElementById('queryInput').value = "In Figure 2, what is the throughput of speculative decoding at batch size 1, and what is the speedup factor over baseline?";
+      } else {
+        document.getElementById('queryInput').value = "Hello! Can you summarize the system capabilities and explain what you do?";
+      }
+    }
+
+    async function submitQuery() {
+      const query = document.getElementById('queryInput').value.trim();
+      const apiKey = document.getElementById('apiKeyInput').value.trim();
+      if (!query) return;
+
+      const sendBtn = document.getElementById('sendBtn');
+      const container = document.getElementById('responseContainer');
+      const answerContent = document.getElementById('answerContent');
+      const compareMode = document.getElementById('compareToggle').checked;
+      const naiveContainer = document.getElementById('naiveCompareContainer');
+
+      sendBtn.disabled = true;
+      sendBtn.innerHTML = `<i class="fa-solid fa-spinner animate-spin"></i> Processing...`;
+      container.classList.remove('hidden');
+      answerContent.innerText = "Routing query and evaluating context...";
+      if (compareMode) {
+        naiveContainer.classList.remove('hidden');
+        document.getElementById('naiveAnswerContent').innerText = "Running Naive RAG baseline...";
+      } else {
+        naiveContainer.classList.add('hidden');
+      }
+
+      try {
+        const endpoint = compareMode ? `${API_BASE}/compare` : `${API_BASE}/query`;
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Key': apiKey,
+          },
+          body: JSON.stringify({
+            query: query,
+            session_id: "demo-session-1"
+          })
+        });
+
+        const rawData = await resp.json();
+        if (!resp.ok) {
+          answerContent.innerText = "Error: " + (rawData.detail || JSON.stringify(rawData));
+          return;
+        }
+
+        const data = compareMode ? rawData.proposed : rawData;
+        if (compareMode && rawData.naive) {
+          document.getElementById('naiveAnswerContent').innerText = rawData.naive.answer;
+          document.getElementById('naiveLatency').innerText = `Naive Latency: ${rawData.naive.latency_ms} ms`;
+        }
+
+        // Render response
+        answerContent.innerText = data.answer;
+        document.getElementById('totalLatency').innerText = data.latency.total_ms;
+        document.getElementById('routingMs').innerText = data.latency.routing_ms;
+        document.getElementById('retrievalMs').innerText = data.latency.retrieval_ms;
+        document.getElementById('rerankMs').innerText = data.latency.rerank_ms;
+        document.getElementById('llmMs').innerText = data.latency.llm_generation_ms;
+
+        // Badge
+        const routeBadge = document.getElementById('routeBadge');
+        routeBadge.innerText = data.route_taken;
+        if (data.route_taken === 'DIRECT_ANSWER') {
+          routeBadge.className = 'badge-route bg-purple-900/60 text-purple-300 border border-purple-500/50';
+        } else if (data.route_taken === 'AGENTIC_MULTIHOP') {
+          routeBadge.className = 'badge-route bg-amber-900/60 text-amber-300 border border-amber-500/50';
+        } else {
+          routeBadge.className = 'badge-route bg-blue-900/60 text-blue-300 border border-blue-500/50';
+        }
+        document.getElementById('confidenceBadge').innerText = `Conf: ${(data.routing_confidence * 100).toFixed(0)}%`;
+
+        // Citations
+        const citContainer = document.getElementById('citationsContainer');
+        const citList = document.getElementById('citationsList');
+        if (data.citations && data.citations.length > 0) {
+          citContainer.classList.remove('hidden');
+          document.getElementById('citationsCount').innerText = `${data.citations.length} Sources Reranked`;
+          citList.innerHTML = data.citations.map(c => `
+            <div class="p-2.5 rounded bg-gray-900/70 border border-gray-800 text-xs space-y-1">
+              <div class="flex justify-between items-center text-gray-400">
+                <span class="font-semibold text-gray-300">${c.document_name} (Page ${c.page_number})</span>
+                <span class="font-mono text-emerald-400 text-[10px]">Score: ${c.score}</span>
+              </div>
+              <div class="text-gray-300 text-[11px] font-mono whitespace-pre-wrap">${c.content_snippet}</div>
+            </div>
+          `).join('');
+        } else {
+          citContainer.classList.add('hidden');
+        }
+
+      } catch (err) {
+        answerContent.innerText = "Network Error: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        sendBtn.innerHTML = `<span>Analyze & Search</span> <i class="fa-solid fa-arrow-right"></i>`;
+      }
+    }
+  </script>
+</body>
+</html>
