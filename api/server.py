@@ -1,9 +1,10 @@
 import logging
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from core.engine.vllm_client import LLMUnavailableError
 from fastapi.staticfiles import StaticFiles
 from config.settings import settings
 from core.engine.session_manager import session_manager
@@ -42,6 +43,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(LLMUnavailableError)
+    async def llm_unavailable_handler(request: Request, exc: LLMUnavailableError):
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     app.include_router(router, prefix="/api/v1")
 

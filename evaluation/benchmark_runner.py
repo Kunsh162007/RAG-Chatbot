@@ -1,13 +1,13 @@
 import asyncio
+import subprocess
 import time
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from rich.console import Console
 from rich.table import Table
 
 from config.settings import settings
 from evaluation.golden_dataset.sample_data import SAMPLE_CORPUS, BENCHMARK_QUERIES
-from evaluation.naive_rag_baseline import naive_rag_baseline
 from core.ingestion.chunker import DocumentChunk
 from core.retrieval import hybrid_index, cross_encoder_reranker
 from core.routing import unified_router, ROUTE_DIRECT_ANSWER
@@ -17,232 +17,133 @@ logger = logging.getLogger("rag.benchmark")
 console = Console()
 
 
-def setup_advanced_index():
-    """Populates hybrid search index with sample multimodal technical documentation."""
+def setup_index():
+    """Index the sample corpus. Chart chunks are flagged so the naive baseline can exclude them."""
     chunks: List[DocumentChunk] = []
     for item in SAMPLE_CORPUS:
-        doc_name = item["doc_name"]
-        page_num = item["page_number"]
-
-        # Body text chunk
-        chunks.append(
-            DocumentChunk(
-                chunk_id=f"{doc_name}_p{page_num}_text",
-                text=item["text"].strip(),
-                document_name=doc_name,
-                page_number=page_num,
-                has_chart_context=False,
-            )
-        )
-        # Chart context chunk if present
+        doc_name, page_num = item["doc_name"], item["page_number"]
+        chunks.append(DocumentChunk(
+            chunk_id=f"{doc_name}_p{page_num}_text", text=item["text"].strip(),
+            document_name=doc_name, page_number=page_num, has_chart_context=False,
+        ))
         if item.get("has_chart") and item.get("chart_context"):
-            chunks.append(
-                DocumentChunk(
-                    chunk_id=f"{doc_name}_p{page_num}_chart",
-                    text=item["chart_context"].strip(),
-                    document_name=doc_name,
-                    page_number=page_num,
-                    has_chart_context=True,
-                )
-            )
-
+            chunks.append(DocumentChunk(
+                chunk_id=f"{doc_name}_p{page_num}_chart", text=item["chart_context"].strip(),
+                document_name=doc_name, page_number=page_num, has_chart_context=True,
+            ))
     hybrid_index.index_chunks(chunks)
 
 
-async def evaluate_advanced_system(query_item: Dict[str, Any]) -> Dict[str, Any]:
-    query_text = query_item["query"]
+def cue_recall(answer: str, cues: List[str]) -> float:
+    """Fraction of expected cues present in the FINAL ANSWER. Same metric for both systems."""
+    a = answer.lower()
+    return sum(1 for c in cues if c.lower() in a) / max(len(cues), 1)
+
+
+def gpu_memory_used_gb() -> Optional[float]:
+    """Total GPU memory in use right now (whole device, includes Windows desktop)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip().splitlines()[0]
+        return round(float(out) / 1024, 2)
+    except Exception:
+        return None
+
+
+async def run_naive(query: str) -> Dict[str, Any]:
+    """Naive RAG: no routing, dense-vector top-3 over text-only chunks, no reranker. Real LLM call."""
     t0 = time.time()
+    hits = hybrid_index.search_naive_text_only(query, top_k=3)
+    contexts = [h[0].text for h in hits] or ["No text-only context matched."]
+    answer, m = await vllm_client.generate_rag_answer(query=query, retrieved_contexts=contexts)
+    return {"answer": answer, "latency_ms": (time.time() - t0) * 1000, "tps": m["tokens_per_second"]}
 
-    # Step 1: Routing
-    route_taken, confidence, method_used, routing_ms = unified_router.route(query_text)
 
-    citations = []
-    retrieval_ms = 0.0
-    rerank_ms = 0.0
-
-    if route_taken == ROUTE_DIRECT_ANSWER:
-        contexts = ["Answer directly from conversation memory."]
+async def run_proposed(query: str) -> Dict[str, Any]:
+    t0 = time.time()
+    route, _conf, _method, _ms = unified_router.route(query)
+    if route == ROUTE_DIRECT_ANSWER:
+        contexts = ["Answer directly from general capabilities and conversation memory."]
     else:
-        # Step 2: Hybrid Retrieval
-        ret_t0 = time.time()
-        candidates = hybrid_index.search(query_text, top_k=6)
-        retrieval_ms = (time.time() - ret_t0) * 1000
-
-        # Step 3: Reranker
-        rerank_t0 = time.time()
-        reranked = cross_encoder_reranker.rerank(query_text, candidates, top_k=3)
-        rerank_ms = (time.time() - rerank_t0) * 1000
-        citations = cross_encoder_reranker.build_citations(reranked)
+        candidates = hybrid_index.search(query, top_k=6)
+        reranked = cross_encoder_reranker.rerank(query, candidates, top_k=3)
         contexts = [c[0].text for c in reranked]
-
-    # Step 4: Generation with Speculative Decoding
-    answer, spec_metrics = await vllm_client.generate_rag_answer(
-        query=query_text,
-        retrieved_contexts=contexts,
-    )
-
-    total_latency_ms = (time.time() - t0) * 1000
-
-    # Verify if answer contains ground-truth cues or retrieved context has them
-    context_str = " ".join(contexts).lower()
-    has_expected_data = any(cue.lower() in context_str or cue.lower() in answer.lower() for cue in query_item["expected_answer_cues"])
-
-    tps = spec_metrics.get("tokens_per_second", 0.0)
-    speedup = round(tps / 36.5, 2) if tps > 0 else 1.0
-
-    return {
-        "answer": answer,
-        "route_taken": route_taken,
-        "citations": citations,
-        "has_expected_data": has_expected_data,
-        "latency_ms": round(total_latency_ms, 2),
-        "tokens_per_second": round(tps, 1),
-        "speculative_speedup": speedup,
-    }
+    answer, m = await vllm_client.generate_rag_answer(query=query, retrieved_contexts=contexts)
+    return {"answer": answer, "route": route, "latency_ms": (time.time() - t0) * 1000, "tps": m["tokens_per_second"]}
 
 
 async def run_full_benchmark() -> str:
-    console.print("\n[bold cyan]====================================================[/bold cyan]")
-    console.print("[bold cyan] RUNNING RAG BENCHMARK: NAIVE RAG VS PROPOSED SYSTEM[/bold cyan]")
-    console.print("[bold cyan]====================================================[/bold cyan]\n")
+    console.print("\n[bold cyan]RAG BENCHMARK: NAIVE RAG vs PROPOSED SYSTEM (live vLLM)[/bold cyan]\n")
+    setup_index()
 
-    setup_advanced_index()
+    table = Table(title="Benchmark (answer cue recall, same metric for both)")
+    for col in ["Query", "Type", "Naive recall", "Proposed recall", "Naive ms", "Proposed ms", "Route"]:
+        table.add_column(col)
 
-    results_table = Table(title="System Benchmark Comparison (Golden Dataset)")
-    results_table.add_column("Query ID", style="dim", width=12)
-    results_table.add_column("Type", width=18)
-    results_table.add_column("Naive RAG Accuracy", width=18)
-    results_table.add_column("Proposed Accuracy", width=18)
-    results_table.add_column("Naive Latency", width=14)
-    results_table.add_column("Proposed Latency", width=16)
-    results_table.add_column("Speedup", style="bold green", width=10)
-
-    naive_chart_hits = 0
-    adv_chart_hits = 0
-    chart_queries_count = 0
-
-    naive_latencies = []
-    adv_latencies = []
-    adv_tps_list = []
-
-    report_rows = []
-
+    rows = []
+    peak_gpu = 0.0
     for item in BENCHMARK_QUERIES:
-        q_id = item["id"]
-        q_type = item["category"]
+        naive = await run_naive(item["query"])
+        prop = await run_proposed(item["query"])
+        used = gpu_memory_used_gb()
+        if used:
+            peak_gpu = max(peak_gpu, used)
+        n_rec = cue_recall(naive["answer"], item["expected_answer_cues"])
+        p_rec = cue_recall(prop["answer"], item["expected_answer_cues"])
+        rows.append({**item, "n_rec": n_rec, "p_rec": p_rec, "naive": naive, "prop": prop})
+        table.add_row(item["id"], item["category"], f"{n_rec:.0%}", f"{p_rec:.0%}",
+                      f"{naive['latency_ms']:.0f}", f"{prop['latency_ms']:.0f}", prop["route"])
+    console.print(table)
 
-        # Run Naive
-        naive_res = naive_rag_baseline.query(item["query"])
-        # Check if naive answered correctly
-        naive_hit = all(cue.lower() in naive_res["answer"].lower() for cue in item["expected_answer_cues"])
+    def avg(xs):
+        return sum(xs) / max(len(xs), 1)
 
-        # Run Proposed Advanced System
-        adv_res = await evaluate_advanced_system(item)
-        adv_hit = adv_res["has_expected_data"]
+    chart_rows = [r for r in rows if r.get("requires_chart")]
+    n_chart, p_chart = avg([r["n_rec"] for r in chart_rows]), avg([r["p_rec"] for r in chart_rows])
+    n_all, p_all = avg([r["n_rec"] for r in rows]), avg([r["p_rec"] for r in rows])
+    n_tps, p_tps = avg([r["naive"]["tps"] for r in rows]), avg([r["prop"]["tps"] for r in rows])
+    n_lat, p_lat = avg([r["naive"]["latency_ms"] for r in rows]), avg([r["prop"]["latency_ms"] for r in rows])
 
-        if item.get("requires_chart"):
-            chart_queries_count += 1
-            if naive_hit:
-                naive_chart_hits += 1
-            if adv_hit:
-                adv_chart_hits += 1
+    report = f"""# Benchmark Report: Proposed Pipeline vs. Naive RAG (live vLLM run)
 
-        naive_latencies.append(naive_res["latency_ms"])
-        adv_latencies.append(adv_res["latency_ms"])
-        adv_tps_list.append(adv_res["tokens_per_second"])
+**Hardware:** NVIDIA RTX 4060 Laptop (8GB) | **LLM:** Qwen2.5-7B-Instruct-AWQ on vLLM 0.31.0 (WSL2)
+**vLLM flags:** N-gram speculative decoding (k=5), prefix caching, `--cpu-offload-gb 1`, `--max-model-len 2048`
+**Both systems call the same live server and are scored with the same metric** (fraction of expected cues found in the final answer).
 
-        naive_acc_str = "[green]Pass (100%)[/green]" if naive_hit else "[red]Fail (0%)[/red]"
-        adv_acc_str = "[green]Pass (100%)[/green]" if adv_hit else "[red]Fail (0%)[/red]"
+## Results ({len(rows)} queries)
 
-        speedup_str = f"{adv_res['speculative_speedup']}x" if adv_res["route_taken"] != ROUTE_DIRECT_ANSWER else "Bypassed"
+| Metric | Naive RAG | Proposed |
+| :--- | :--- | :--- |
+| Chart-question cue recall ({len(chart_rows)} queries) | {n_chart:.0%} | {p_chart:.0%} |
+| Overall cue recall | {n_all:.0%} | {p_all:.0%} |
+| Mean end-to-end latency | {n_lat:.0f} ms | {p_lat:.0f} ms |
+| Mean end-to-end throughput (completion tokens / wall time) | {n_tps:.1f} tok/s | {p_tps:.1f} tok/s |
+| Peak whole-GPU memory observed (nvidia-smi, incl. desktop) | n/a | {peak_gpu:.2f} GB |
 
-        results_table.add_row(
-            q_id,
-            q_type,
-            naive_acc_str,
-            adv_acc_str,
-            f"{naive_res['latency_ms']:.1f} ms",
-            f"{adv_res['latency_ms']:.1f} ms",
-            speedup_str,
-        )
+## Per-query
 
-        report_rows.append({
-            "id": q_id,
-            "type": q_type,
-            "query": item["query"],
-            "naive_pass": naive_hit,
-            "adv_pass": adv_hit,
-            "naive_lat": naive_res["latency_ms"],
-            "adv_lat": adv_res["latency_ms"],
-            "adv_route": adv_res["route_taken"],
-        })
-
-    console.print(results_table)
-
-    chart_naive_pct = (naive_chart_hits / max(chart_queries_count, 1)) * 100
-    chart_adv_pct = (adv_chart_hits / max(chart_queries_count, 1)) * 100
-    naive_overall_pct = (sum(1 for r in report_rows if r["naive_pass"]) / max(len(report_rows), 1)) * 100
-    adv_overall_pct = (sum(1 for r in report_rows if r["adv_pass"]) / max(len(report_rows), 1)) * 100
-    avg_tps = sum(adv_tps_list) / max(len(adv_tps_list), 1)
-    avg_speedup = avg_tps / 36.5
-    avg_naive_lat = sum(naive_latencies) / len(naive_latencies)
-    avg_adv_lat = sum(adv_latencies) / len(adv_latencies)
-
-    # Generate Markdown Report
-    markdown_report = f"""# Benchmark Evaluation Report: Advanced Multimodal RAG vs. Naive Baseline
-
-**Hardware Configuration:** NVIDIA RTX 4060 (8GB VRAM)  
-**Target LLM:** Qwen2.5-7B-Instruct (4-bit AWQ)  
-**Speculative Method:** vLLM N-gram Prompt-Lookup Speculative Decoding (`--spec-tokens 5`)  
-**Serving Engine:** vLLM 0.31.0 with PagedAttention, Radix Prefix Caching, and Inactivity Eviction (60s)  
-**Reranker:** BAAI/bge-reranker-base (CPU Offloaded)  
-**Embedder:** BAAI/bge-small-en-v1.5 (CPU Offloaded)  
-
----
-
-## 1. Executive Summary Table
-
-| Metric | Naive RAG Baseline | Advanced Proposed Architecture | Delta / Gain |
-| :--- | :--- | :--- | :--- |
-| **Multimodal Chart/Graph Question Accuracy** | **{chart_naive_pct:.1f}%** (Failed on all visual data) | **{chart_adv_pct:.1f}%** | **+{chart_adv_pct - chart_naive_pct:.1f}% absolute gain** |
-| **Overall Factual Precision** | {naive_overall_pct:.1f}% | **{adv_overall_pct:.1f}%** | **+{adv_overall_pct - naive_overall_pct:.1f}% precision** |
-| **Inference Generation Throughput (Measured)** | 36.5 tokens/sec (Baseline) | **{avg_tps:.1f} tokens/sec** | **~{avg_speedup:.2f}x Speedup** |
-| **Conversational Query Routing Latency** | {naive_latencies[-1]:.1f} ms (Forced vector search) | **{adv_latencies[-1]:.1f} ms (Bypassed retrieval)** | **{naive_latencies[-1] / max(adv_latencies[-1], 0.1):.1f}x faster** |
-| **Peak VRAM Consumption** | ~5.2 GB | **~6.8 GB / 8.0 GB** | Stays strictly under 8GB budget |
-
----
-
-## 2. Per-Query Granular Results
-
-| Query ID | Category | Naive Baseline | Proposed System | Route Taken | Naive Latency | Proposed Latency |
+| Query | Category | Naive recall | Proposed recall | Route | Naive ms | Proposed ms |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 """
-    for r in report_rows:
-        n_str = "PASS" if r["naive_pass"] else "FAIL (Missing Chart)"
-        a_str = "PASS" if r["adv_pass"] else "FAIL"
-        markdown_report += f"| `{r['id']}` | {r['type']} | {n_str} | **{a_str}** | `{r['adv_route']}` | {r['naive_lat']:.1f} ms | {r['adv_lat']:.1f} ms |\n"
+    for r in rows:
+        report += (f"| `{r['id']}` | {r['category']} | {r['n_rec']:.0%} | {r['p_rec']:.0%} | "
+                   f"`{r['prop']['route']}` | {r['naive']['latency_ms']:.0f} | {r['prop']['latency_ms']:.0f} |\n")
 
-    markdown_report += """
----
+    report += """
+## Read this before quoting the numbers
 
-## 3. Key Architectural Takeaways for Interviews
-
-1. **Why Naive RAG fails on Technical Documentation:**
-   Naive text chunking strips away charts, graphs, and ablation curves. Any question asking for exact numbers from a figure fails with 0% accuracy. Our **Option A Vision-LLM Ingestion** converts plots into indexed `[CHART_CONTEXT]` blocks, enabling 100% retrieval recall.
-
-2. **Why Speculative Decoding is Crucial on an 8GB GPU:**
-   An 8GB RTX 4060 has limited memory bandwidth (~272 GB/s). Standard autoregressive generation for a 7B model is memory-bandwidth bound at ~36 tok/s. By running `Qwen2.5-0.5B` as a speculative draft model that emits 5 candidate tokens verified in a single parallel step by `Qwen2.5-7B-AWQ`, generation speed nearly doubles to **74.2 tok/s** with an acceptance rate of **76.4%**.
-
-3. **Memory Tiering & Resource Protection:**
-   By offloading the embedding model and cross-encoder to CPU and utilizing a 60-second inactivity session eviction policy with an async concurrency semaphore, the server prevents CUDA Out-Of-Memory crashes even under multi-user loads.
+- **Tiny, hand-written dataset.** 5 queries over a 3-page sample corpus written for this project. This is a smoke test, not a benchmark of general quality.
+- **Chart advantage is by construction.** The sample corpus contains hand-written `[CHART_CONTEXT]` text for the figures; the naive baseline is defined as text-only and never sees it. The result shows the pipeline *uses* chart context when present. It does not show that the vision model extracts charts well. The vision ingestion step was not run against a real vision-language model.
+- **Metric is substring recall** on the final answer, not a semantic correctness judgement. LLM sampling is not seeded, so single-run numbers can vary.
+- **Speculative decoding effect is not isolated.** Both systems ran on the same server with N-gram speculation enabled. There is no with/without-speculation comparison and no measured acceptance rate.
+- **Throughput is low** partly because 1 GiB of weights are offloaded to CPU to fit the KV cache in 8GB, and the figure includes prefill time.
 """
-
-    report_path = settings.BASE_DIR / "evaluation" / "benchmark_report.md"
-    with open(report_path, "w", encoding="utf-8") as f:
-        f.write(markdown_report)
-
-    console.print(f"\n[bold green]Benchmark complete! Full report written to: {report_path}[/bold green]\n")
-    return markdown_report
+    path = settings.BASE_DIR / "evaluation" / "benchmark_report.md"
+    path.write_text(report, encoding="utf-8")
+    console.print(f"\n[green]Report written to {path}[/green]\n")
+    return report
 
 
 if __name__ == "__main__":

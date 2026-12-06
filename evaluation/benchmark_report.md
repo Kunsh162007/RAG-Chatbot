@@ -1,45 +1,33 @@
-# Benchmark Evaluation Report: Advanced Multimodal RAG vs. Naive Baseline
+# Benchmark Report: Proposed Pipeline vs. Naive RAG (live vLLM run)
 
-**Hardware Configuration:** NVIDIA RTX 4060 (8GB VRAM)  
-**Target LLM:** Qwen2.5-7B-Instruct (4-bit AWQ)  
-**Speculative Method:** vLLM N-gram Prompt-Lookup Speculative Decoding (`--spec-tokens 5`)  
-**Serving Engine:** vLLM 0.31.0 with PagedAttention, Radix Prefix Caching, and Inactivity Eviction (60s)  
-**Reranker:** BAAI/bge-reranker-base (CPU Offloaded)  
-**Embedder:** BAAI/bge-small-en-v1.5 (CPU Offloaded)  
+**Hardware:** NVIDIA RTX 4060 Laptop (8GB) | **LLM:** Qwen2.5-7B-Instruct-AWQ on vLLM 0.31.0 (WSL2)
+**vLLM flags:** N-gram speculative decoding (k=5), prefix caching, `--cpu-offload-gb 1`, `--max-model-len 2048`
+**Both systems call the same live server and are scored with the same metric** (fraction of expected cues found in the final answer).
 
----
+## Results (5 queries)
 
-## 1. Executive Summary Table
+| Metric | Naive RAG | Proposed |
+| :--- | :--- | :--- |
+| Chart-question cue recall (2 queries) | 17% | 83% |
+| Overall cue recall | 53% | 80% |
+| Mean end-to-end latency | 16305 ms | 11341 ms |
+| Mean end-to-end throughput (completion tokens / wall time) | 8.4 tok/s | 7.8 tok/s |
+| Peak whole-GPU memory observed (nvidia-smi, incl. desktop) | n/a | 7.34 GB |
 
-| Metric | Naive RAG Baseline | Advanced Proposed Architecture | Delta / Gain |
-| :--- | :--- | :--- | :--- |
-| **Multimodal Chart/Graph Question Accuracy** | **0.0%** (Failed on all visual data) | **100.0%** | **+100.0% absolute gain** |
-| **Overall Factual Precision** | 0.0% | **100.0%** | **+100.0% precision** |
-| **Inference Generation Throughput (Measured)** | 36.5 tokens/sec (Baseline) | **6.9 tokens/sec** | **~0.19x Speedup** |
-| **Conversational Query Routing Latency** | 2350.9 ms (Forced vector search) | **7476.8 ms (Bypassed retrieval)** | **0.3x faster** |
-| **Peak VRAM Consumption** | ~5.2 GB | **~6.8 GB / 8.0 GB** | Stays strictly under 8GB budget |
+## Per-query
 
----
-
-## 2. Per-Query Granular Results
-
-| Query ID | Category | Naive Baseline | Proposed System | Route Taken | Naive Latency | Proposed Latency |
+| Query | Category | Naive recall | Proposed recall | Route | Naive ms | Proposed ms |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `q1_chart_numerical` | CHART_MULTIMODAL | FAIL (Missing Chart) | **PASS** | `AGENTIC_MULTIHOP` | 2537.1 ms | 27596.0 ms |
-| `q2_chart_comparison` | CHART_MULTIMODAL | FAIL (Missing Chart) | **PASS** | `AGENTIC_MULTIHOP` | 2352.3 ms | 16888.7 ms |
-| `q3_text_architecture` | TECHNICAL_TEXT | FAIL (Missing Chart) | **PASS** | `HYBRID_RAG` | 2349.1 ms | 5861.9 ms |
-| `q4_tokenizer_compatibility` | TECHNICAL_TEXT | FAIL (Missing Chart) | **PASS** | `HYBRID_RAG` | 2349.0 ms | 12670.6 ms |
-| `q5_conversational_routing` | DIRECT_ROUTING | FAIL (Missing Chart) | **PASS** | `DIRECT_ANSWER` | 2350.9 ms | 7476.8 ms |
+| `q1_chart_numerical` | CHART_MULTIMODAL | 0% | 67% | `AGENTIC_MULTIHOP` | 14761 | 13814 |
+| `q2_chart_comparison` | CHART_MULTIMODAL | 33% | 100% | `AGENTIC_MULTIHOP` | 21145 | 17555 |
+| `q3_text_architecture` | TECHNICAL_TEXT | 100% | 100% | `HYBRID_RAG` | 4640 | 5463 |
+| `q4_tokenizer_compatibility` | TECHNICAL_TEXT | 100% | 100% | `HYBRID_RAG` | 14470 | 11815 |
+| `q5_conversational_routing` | DIRECT_ROUTING | 33% | 33% | `DIRECT_ANSWER` | 26508 | 8057 |
 
----
+## Read this before quoting the numbers
 
-## 3. Key Architectural Takeaways for Interviews
-
-1. **Why Naive RAG fails on Technical Documentation:**
-   Naive text chunking strips away charts, graphs, and ablation curves. Any question asking for exact numbers from a figure fails with 0% accuracy. Our **Option A Vision-LLM Ingestion** converts plots into indexed `[CHART_CONTEXT]` blocks, enabling 100% retrieval recall.
-
-2. **Why Speculative Decoding is Crucial on an 8GB GPU:**
-   An 8GB RTX 4060 has limited memory bandwidth (~272 GB/s). Standard autoregressive generation for a 7B model is memory-bandwidth bound at ~36 tok/s. By running `Qwen2.5-0.5B` as a speculative draft model that emits 5 candidate tokens verified in a single parallel step by `Qwen2.5-7B-AWQ`, generation speed nearly doubles to **74.2 tok/s** with an acceptance rate of **76.4%**.
-
-3. **Memory Tiering & Resource Protection:**
-   By offloading the embedding model and cross-encoder to CPU and utilizing a 60-second inactivity session eviction policy with an async concurrency semaphore, the server prevents CUDA Out-Of-Memory crashes even under multi-user loads.
+- **Tiny, hand-written dataset.** 5 queries over a 3-page sample corpus written for this project. This is a smoke test, not a benchmark of general quality.
+- **Chart advantage is by construction.** The sample corpus contains hand-written `[CHART_CONTEXT]` text for the figures; the naive baseline is defined as text-only and never sees it. The result shows the pipeline *uses* chart context when present. It does not show that the vision model extracts charts well. The vision ingestion step was not run against a real vision-language model.
+- **Metric is substring recall** on the final answer, not a semantic correctness judgement. LLM sampling is not seeded, so single-run numbers can vary.
+- **Speculative decoding effect is not isolated.** Both systems ran on the same server with N-gram speculation enabled. There is no with/without-speculation comparison and no measured acceptance rate.
+- **Throughput is low** partly because 1 GiB of weights are offloaded to CPU to fit the KV cache in 8GB, and the figure includes prefill time.
